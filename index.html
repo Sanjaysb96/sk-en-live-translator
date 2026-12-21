@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SK ↔ EN Live Voice Translator</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .app {
+      width: 100%;
+      max-width: 820px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; }
+    .sub { color: var(--muted); margin: 0 0 20px; font-size: 0.95rem; }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    select, button {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.95rem;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover { border-color: var(--accent); }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    @media (max-width: 700px) {
+      .grid, .controls { grid-template-columns: 1fr; }
+    }
+    .box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .label { font-size: 0.85rem; color: var(--muted); font-weight: 600; }
+    textarea {
+      width: 100%;
+      min-height: 150px;
+      resize: vertical;
+      background: transparent;
+      color: var(--text);
+      border: none;
+      outline: none;
+      font-size: 1.05rem;
+      line-height: 1.5;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+      align-items: center;
+    }
+    .primary {
+      background: var(--accent);
+      color: #062033;
+      border: none;
+    }
+    .recording {
+      background: var(--accent-2);
+      color: #052e16;
+      border: none;
+    }
+    .voice-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 10px;
+      margin-top: 14px;
+      align-items: center;
+    }
+    @media (max-width: 700px) {
+      .voice-row { grid-template-columns: 1fr; }
+    }
+    .status { color: var(--muted); font-size: 0.88rem; margin-left: auto; }
+    .toggle { display: flex; align-items: center; gap: 8px; font-size: 0.92rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>Slovak ↔ English Live Translator</h1>
+    <p class="sub">Speak in one language to see the translated text immediately and optionally hear live audio.</p>
+
+    <div class="controls">
+      <select id="sourceLang" aria-label="Source language">
+        <option value="en-US" data-pair="en">English (Spoken)</option>
+        <option value="sk-SK" data-pair="sk">Slovenčina / Slovak (Spoken)</option>
+      </select>
+      <button id="swapBtn" type="button" title="Swap languages">⇄ Swap</button>
+      <select id="targetLang" aria-label="Target language">
+        <option value="sk" selected>Slovenčina / Slovak (Output)</option>
+        <option value="en">English (Output)</option>
+      </select>
+    </div>
+
+    <div class="grid">
+      <div class="box">
+        <div class="label" id="sourceLabel">Heard Speech (English)</div>
+        <textarea id="sourceText" placeholder="Start speaking or type here..."></textarea>
+      </div>
+      <div class="box">
+        <div class="label" id="targetLabel">Live Translation (Slovak)</div>
+        <textarea id="targetText" readonly placeholder="Translation appears here..."></textarea>
+      </div>
+    </div>
+
+    <div class="voice-row">
+      <select id="voiceSelect" aria-label="Output voice"></select>
+      <label class="toggle">
+        <input type="checkbox" id="liveAudio" checked />
+        Hear live translation
+      </label>
+      <button id="speakBtn" type="button">🔊 Speak Now</button>
+    </div>
+
+    <div class="actions">
+      <button id="micBtn" class="primary" type="button">🎙 Start Live Mic</button>
+      <button id="clearBtn" type="button">Clear</button>
+      <span class="status" id="status">Ready</span>
+    </div>
+  </div>
+
+  <script>
+    const sourceLangEl = document.getElementById('sourceLang');
+    const targetLangEl = document.getElementById('targetLang');
+    const sourceTextEl = document.getElementById('sourceText');
+    const targetTextEl = document.getElementById('targetText');
+    const voiceSelectEl = document.getElementById('voiceSelect');
+    const liveAudioEl = document.getElementById('liveAudio');
+    const micBtn = document.getElementById('micBtn');
+    const speakBtn = document.getElementById('speakBtn');
+    const swapBtn = document.getElementById('swapBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const statusEl = document.getElementById('status');
+    const sourceLabel = document.getElementById('sourceLabel');
+    const targetLabel = document.getElementById('targetLabel');
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+    let isListening = false;
+    let voices = [];
+    let lastSpoken = '';
+    let translateTimer = null;
+
+    function syncDirectionFromSource() {
+      const isEnglishSource = sourceLangEl.value.startsWith('en');
+      targetLangEl.value = isEnglishSource ? 'sk' : 'en';
+      updateLabels();
+      populateVoices();
+    }
+
+    function syncDirectionFromTarget() {
+      const isSlovakTarget = targetLangEl.value === 'sk';
+      sourceLangEl.value = isSlovakTarget ? 'en-US' : 'sk-SK';
+      updateLabels();
+      populateVoices();
+    }
+
+    function updateLabels() {
+      const srcIsEn = sourceLangEl.value.startsWith('en');
+      sourceLabel.textContent = srcIsEn ? 'Heard Speech (English)' : 'Heard Speech (Slovak)';
+      targetLabel.textContent = targetLangEl.value === 'sk'
+        ? 'Live Translation (Slovak)'
+        : 'Live Translation (English)';
+    }
+
+    function populateVoices() {
+      voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+      const targetPrefix = targetLangEl.value;
+      const matching = voices.filter(v => v.lang.toLowerCase().startsWith(targetPrefix));
+      const pool = matching.length ? matching : voices;
+
+      voiceSelectEl.innerHTML = '';
+      pool.forEach((voice) => {
+        const opt = document.createElement('option');
+        opt.value = voice.name;
+        opt.textContent = `${voice.name} (${voice.lang})`;
+        voiceSelectEl.appendChild(opt);
+      });
+    }
+
+    function speakText(text) {
+      if (!window.speechSynthesis || !text.trim()) return;
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      const selected = voices.find(v => v.name === voiceSelectEl.value);
+      if (selected) utter.voice = selected;
+      utter.lang = targetLangEl.value === 'sk' ? 'sk-SK' : 'en-US';
+      window.speechSynthesis.speak(utter);
+    }
+
+    async function translateNow(text, { speak = false } = {}) {
+      const trimmed = text.trim();
+      if (!trimmed) {
+        targetTextEl.value = '';
+        return;
+      }
+      const from = sourceLangEl.value.startsWith('en') ? 'en' : 'sk';
+      const to = targetLangEl.value;
+      if (from === to) {
+        targetTextEl.value = trimmed;
+        return;
+      }
+
+      statusEl.textContent = 'Translating...';
+      try {
+        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${from}|${to}`;
+        const res = await fetch(url);
+        const data = await res.json();
+        const translated = data?.responseData?.translatedText || '';
+        targetTextEl.value = translated;
+        statusEl.textContent = isListening ? 'Listening & translating...' : 'Ready';
+
+        if (speak && liveAudioEl.checked && translated && translated !== lastSpoken) {
+          lastSpoken = translated;
+          speakText(translated);
+        }
+      } catch (err) {
+        statusEl.textContent = 'Translation error';
+      }
+    }
+
+    function setupRecognition() {
+      if (!SpeechRecognition) {
+        statusEl.textContent = 'Speech recognition requires Chrome/Edge';
+        micBtn.disabled = true;
+        return;
+      }
+      recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      recognition.onresult = (event) => {
+        let transcript = '';
+        let hasFinal = false;
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          transcript += event.results[i][0].transcript;
+          if (event.results[i].isFinal) hasFinal = true;
+        }
+        sourceTextEl.value = transcript;
+        clearTimeout(translateTimer);
+        translateTimer = setTimeout(() => {
+          translateNow(transcript, { speak: hasFinal });
+        }, hasFinal ? 50 : 350);
+      };
+
+      recognition.onerror = (e) => {
+        statusEl.textContent = `Mic error: ${e.error}`;
+        stopListening();
+      };
+
+      recognition.onend = () => {
+        if (isListening) recognition.start();
+      };
+    }
+
+    function startListening() {
+      if (!recognition) setupRecognition();
+      if (!recognition) return;
+      recognition.lang = sourceLangEl.value;
+      isListening = true;
+      micBtn.textContent = '⏹ Stop Live Mic';
+      micBtn.className = 'recording';
+      statusEl.textContent = 'Listening & translating...';
+      recognition.start();
+    }
+
+    function stopListening() {
+      isListening = false;
+      micBtn.textContent = '🎙 Start Live Mic';
+      micBtn.className = 'primary';
+      statusEl.textContent = 'Stopped';
+      if (recognition) recognition.stop();
+    }
+
+    micBtn.addEventListener('click', () => (isListening ? stopListening() : startListening()));
+    speakBtn.addEventListener('click', () => speakText(targetTextEl.value));
+    clearBtn.addEventListener('click', () => {
+      sourceTextEl.value = '';
+      targetTextEl.value = '';
+      lastSpoken = '';
+      statusEl.textContent = 'Cleared';
+    });
+
+    swapBtn.addEventListener('click', () => {
+      const prevTarget = targetLangEl.value;
+      sourceLangEl.value = prevTarget === 'sk' ? 'sk-SK' : 'en-US';
+      targetLangEl.value = prevTarget === 'sk' ? 'en' : 'sk';
+      updateLabels();
+      populateVoices();
+      if (isListening && recognition) {
+        recognition.stop();
+        recognition.lang = sourceLangEl.value;
+        recognition.start();
+      }
+      translateNow(sourceTextEl.value, { speak: false });
+    });
+
+    sourceLangEl.addEventListener('change', () => {
+      syncDirectionFromSource();
+      if (isListening && recognition) {
+        recognition.stop();
+        recognition.lang = sourceLangEl.value;
+        recognition.start();
+      }
+    });
+    targetLangEl.addEventListener('change', syncDirectionFromTarget);
+
+    sourceTextEl.addEventListener('input', () => {
+      clearTimeout(translateTimer);
+      translateTimer = setTimeout(() => translateNow(sourceTextEl.value, { speak: false }), 350);
+    });
+
+    if (window.speechSynthesis) {
+      window.speechSynthesis.onvoiceschanged = populateVoices;
+    }
+
+    updateLabels();
+    populateVoices();
+    setupRecognition();
+  </script>
+</body>
+</html>
