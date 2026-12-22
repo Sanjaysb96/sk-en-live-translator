@@ -13,6 +13,8 @@
       --accent: #38bdf8;
       --green: #22c55e;
       --amber: #f59e0b;
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.16);
       --border: #334155;
     }
     * { box-sizing: border-box; }
@@ -36,7 +38,21 @@
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
     }
     h1 { margin: 0 0 6px; font-size: 1.4rem; }
-    .sub { color: var(--muted); margin: 0 0 16px; font-size: 0.9rem; }
+    .sub { color: var(--muted); margin: 0 0 12px; font-size: 0.9rem; }
+    .stop-banner {
+      display: none;
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 2px solid var(--red);
+      background: var(--red-bg);
+      color: #fecaca;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-align: center;
+      text-transform: uppercase;
+    }
+    .stop-banner.visible { display: block; }
     .controls {
       display: grid;
       grid-template-columns: 1fr auto 1fr;
@@ -44,7 +60,7 @@
       align-items: center;
       margin-bottom: 14px;
     }
-    select, button {
+    select, button, input[type="number"] {
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
@@ -89,6 +105,11 @@
       min-height: 20px;
       font-style: italic;
     }
+    .pending-bar {
+      font-size: 0.85rem;
+      color: #fde68a;
+      min-height: 20px;
+    }
     .history {
       margin-top: 12px;
       background: var(--bg);
@@ -104,7 +125,7 @@
     .history-item:last-child { border-bottom: none; }
     .voice-row {
       display: grid;
-      grid-template-columns: 1fr auto auto auto;
+      grid-template-columns: 1fr auto auto auto auto;
       gap: 10px;
       margin-top: 12px;
       align-items: center;
@@ -117,6 +138,14 @@
       color: var(--muted);
       user-select: none;
     }
+    .pause-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+    .pause-wrap input { width: 72px; padding: 8px; }
     .actions {
       display: flex;
       flex-wrap: wrap;
@@ -128,12 +157,17 @@
     .recording { background: var(--green); color: #052e16; border: none; padding: 12px 18px; }
     .speaking { background: var(--amber); color: #451a03; border: none; padding: 12px 18px; }
     .status { color: var(--muted); font-size: 0.9rem; margin-left: auto; }
+    .status.stopped { color: var(--red); font-weight: 800; }
   </style>
 </head>
 <body>
   <div class="app">
     <h1>Slovak ↔ English Live Translator</h1>
-    <p class="sub">Stays on for natural conversation while blocking duplicate repeats & speaker echo.</p>
+    <p class="sub">Waits for your pause before translating, with a red stop highlight when paused.</p>
+
+    <div id="stopBanner" class="stop-banner visible" role="alert">
+      STOP TRANSLATING — MIC PAUSED
+    </div>
 
     <div class="controls">
       <select id="sourceLang" aria-label="Source language">
@@ -152,6 +186,7 @@
         <div class="label" id="sourceLabel">Heard Speech (Slovak)</div>
         <textarea id="sourceText" placeholder="Speak naturally or type here..."></textarea>
         <div class="interim" id="interimText"></div>
+        <div class="pending-bar" id="pendingText"></div>
       </div>
       <div class="box">
         <div class="label" id="targetLabel">Latest Translation (English)</div>
@@ -161,6 +196,10 @@
 
     <div class="voice-row">
       <select id="voiceSelect" aria-label="Output voice"></select>
+      <label class="pause-wrap">
+        Wait (s)
+        <input id="pauseSec" type="number" min="1" max="20" step="0.5" value="5" />
+      </label>
       <label class="toggle">
         <input type="checkbox" id="liveAudio" checked />
         Speak aloud
@@ -175,7 +214,7 @@
 
     <div class="actions">
       <button id="micBtn" class="primary" type="button">🎙 Start Conversation</button>
-      <span class="status" id="status">Ready</span>
+      <span class="status stopped" id="status">STOP TRANSLATING</span>
     </div>
   </div>
 
@@ -184,8 +223,10 @@
     const targetLangEl = document.getElementById('targetLang');
     const sourceTextEl = document.getElementById('sourceText');
     const interimTextEl = document.getElementById('interimText');
+    const pendingTextEl = document.getElementById('pendingText');
     const targetTextEl = document.getElementById('targetText');
     const voiceSelectEl = document.getElementById('voiceSelect');
+    const pauseSecEl = document.getElementById('pauseSec');
     const liveAudioEl = document.getElementById('liveAudio');
     const historyBox = document.getElementById('historyBox');
     const micBtn = document.getElementById('micBtn');
@@ -193,6 +234,7 @@
     const swapBtn = document.getElementById('swapBtn');
     const clearBtn = document.getElementById('clearBtn');
     const statusEl = document.getElementById('status');
+    const stopBannerEl = document.getElementById('stopBanner');
     const sourceLabel = document.getElementById('sourceLabel');
     const targetLabel = document.getElementById('targetLabel');
 
@@ -203,11 +245,36 @@
     let isSpeaking = false;
     let echoGuardUntil = 0;
     let lastProcessedIndex = -1;
+    let pendingPhrase = '';
+    let flushTimer = null;
     let voices = [];
-    const recentPhrases = new Map(); // normalized phrase -> timestamp
+    const recentPhrases = new Map();
 
     function normalize(s) {
       return s.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+    }
+
+    function setStopHighlight(show, text = 'STOP TRANSLATING — MIC PAUSED') {
+      if (show) {
+        stopBannerEl.textContent = text;
+        stopBannerEl.classList.add('visible');
+        statusEl.classList.add('stopped');
+      } else {
+        stopBannerEl.classList.remove('visible');
+        statusEl.classList.remove('stopped');
+      }
+    }
+
+    function getPauseMs() {
+      const sec = parseFloat(pauseSecEl.value);
+      return Number.isFinite(sec) && sec >= 1 ? sec * 1000 : 5000;
+    }
+
+    function clearPendingQueue() {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      pendingPhrase = '';
+      pendingTextEl.textContent = '';
     }
 
     function updateLabels() {
@@ -236,12 +303,15 @@
       if (mode === 'speaking') {
         micBtn.textContent = '🔊 Speaking (Muted)...';
         micBtn.className = 'speaking';
+        setStopHighlight(true, 'STOP TRANSLATING — SPEAKER ECHO GUARD');
       } else if (mode === 'on') {
         micBtn.textContent = '⏹ Stop Conversation';
         micBtn.className = 'recording';
+        setStopHighlight(false);
       } else {
         micBtn.textContent = '🎙 Start Conversation';
         micBtn.className = 'primary';
+        setStopHighlight(true, 'STOP TRANSLATING — MIC OFF');
       }
     }
 
@@ -264,9 +334,22 @@
       isRecognizing = false;
     }
 
+    function queueFinalPhrase(text) {
+      pendingPhrase = (pendingPhrase + ' ' + text).trim();
+      const waitSec = (getPauseMs() / 1000).toFixed(1);
+      pendingTextEl.textContent = `Waiting ${waitSec}s to finish sentence: "${pendingPhrase}"`;
+      clearTimeout(flushTimer);
+      flushTimer = setTimeout(() => {
+        const phraseToTranslate = pendingPhrase;
+        clearPendingQueue();
+        if (phraseToTranslate) handleFinalPhrase(phraseToTranslate);
+      }, getPauseMs());
+    }
+
     function startRecognition() {
       if (!SpeechRecognition) {
-        statusEl.textContent = 'Use Chrome or Edge';
+        statusEl.textContent = 'STOP TRANSLATING — Use Chrome or Edge';
+        setStopHighlight(true, 'STOP TRANSLATING — BROWSER UNSUPPORTED');
         return;
       }
       if (!wantsOn || isSpeaking || isRecognizing) return;
@@ -298,7 +381,7 @@
           if (res.isFinal) {
             if (i <= lastProcessedIndex) continue;
             lastProcessedIndex = i;
-            handleFinalPhrase(text);
+            queueFinalPhrase(text);
           } else {
             interim += (interim ? ' ' : '') + text;
           }
@@ -308,7 +391,8 @@
 
       recognition.onerror = (e) => {
         if (e.error === 'no-speech' || e.error === 'aborted') return;
-        statusEl.textContent = `Mic error: ${e.error}`;
+        statusEl.textContent = `STOP TRANSLATING — Mic error: ${e.error}`;
+        setStopHighlight(true, `STOP TRANSLATING — MIC ERROR (${e.error})`);
       };
 
       recognition.onend = () => {
@@ -318,7 +402,7 @@
           setTimeout(startRecognition, 350);
         } else if (!wantsOn && !isSpeaking) {
           setMicUI('off');
-          statusEl.textContent = 'Stopped';
+          statusEl.textContent = 'STOP TRANSLATING';
         }
       };
 
@@ -329,12 +413,12 @@
       const clean = text.trim();
       if (!window.speechSynthesis || !clean) return;
 
-      // Pause mic briefly while speaking so speaker echo can't trigger another turn
       isSpeaking = true;
+      clearPendingQueue();
       stopRecognition();
       window.speechSynthesis.cancel();
       setMicUI('speaking');
-      statusEl.textContent = 'Speaking translation...';
+      statusEl.textContent = 'STOP TRANSLATING — Speaking translation...';
 
       const utter = new SpeechSynthesisUtterance(clean);
       const selected = voices.find(v => v.name === voiceSelectEl.value);
@@ -350,7 +434,7 @@
           setTimeout(startRecognition, 700);
         } else {
           setMicUI('off');
-          statusEl.textContent = 'Ready';
+          statusEl.textContent = 'STOP TRANSLATING';
         }
       };
 
@@ -364,7 +448,6 @@
       const now = Date.now();
       if (!norm || norm.length < 2) return;
 
-      // Prune old entries (> 12s) and reject duplicates inside that window
       for (const [k, t] of recentPhrases.entries()) {
         if (now - t > 12000) recentPhrases.delete(k);
       }
@@ -392,10 +475,11 @@
         if (liveAudioEl.checked) {
           speakText(translated);
         } else {
-          statusEl.textContent = wantsOn ? 'Listening continuously...' : 'Ready';
+          statusEl.textContent = wantsOn ? 'Listening continuously...' : 'STOP TRANSLATING';
         }
       } catch (_) {
-        statusEl.textContent = 'Translation error';
+        statusEl.textContent = 'STOP TRANSLATING — Translation error';
+        setStopHighlight(true, 'STOP TRANSLATING — TRANSLATION ERROR');
       }
     }
 
@@ -403,11 +487,12 @@
       if (wantsOn) {
         wantsOn = false;
         isSpeaking = false;
+        clearPendingQueue();
         window.speechSynthesis?.cancel();
         stopRecognition();
         interimTextEl.textContent = '';
         setMicUI('off');
-        statusEl.textContent = 'Stopped';
+        statusEl.textContent = 'STOP TRANSLATING';
       } else {
         wantsOn = true;
         setMicUI('on');
@@ -418,43 +503,39 @@
     speakBtn.addEventListener('click', () => speakText(targetTextEl.value));
 
     clearBtn.addEventListener('click', () => {
+      clearPendingQueue();
       sourceTextEl.value = '';
       targetTextEl.value = '';
       interimTextEl.textContent = '';
       recentPhrases.clear();
-      historyBox.innerHTML = '<div style="color: var(--muted);">Conversation log cleared.</div>';
+      historyBox.innerHTML = '<div style="color: var(--muted);">Conversation log will appear here.</div>';
     });
+
+    function restartIfRunning() {
+      clearPendingQueue();
+      updateLabels();
+      populateVoices();
+      if (wantsOn) {
+        stopRecognition();
+        setTimeout(startRecognition, 300);
+      }
+    }
 
     swapBtn.addEventListener('click', () => {
       const nextSource = targetLangEl.value === 'sk' ? 'sk-SK' : 'en-US';
       sourceLangEl.value = nextSource;
       targetLangEl.value = nextSource.startsWith('sk') ? 'en' : 'sk';
-      updateLabels();
-      populateVoices();
-      if (wantsOn) {
-        stopRecognition();
-        setTimeout(startRecognition, 300);
-      }
+      restartIfRunning();
     });
 
     sourceLangEl.addEventListener('change', () => {
       targetLangEl.value = sourceLangEl.value.startsWith('sk') ? 'en' : 'sk';
-      updateLabels();
-      populateVoices();
-      if (wantsOn) {
-        stopRecognition();
-        setTimeout(startRecognition, 300);
-      }
+      restartIfRunning();
     });
 
     targetLangEl.addEventListener('change', () => {
       sourceLangEl.value = targetLangEl.value === 'en' ? 'sk-SK' : 'en-US';
-      updateLabels();
-      populateVoices();
-      if (wantsOn) {
-        stopRecognition();
-        setTimeout(startRecognition, 300);
-      }
+      restartIfRunning();
     });
 
     if (window.speechSynthesis) {
