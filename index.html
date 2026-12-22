@@ -30,7 +30,7 @@
     }
     .app {
       width: 100%;
-      max-width: 860px;
+      max-width: 880px;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 16px;
@@ -53,6 +53,19 @@
       text-transform: uppercase;
     }
     .stop-banner.visible { display: block; }
+    .speaker-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+    }
+    .speaker-btn.active-a { border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: #e0f2fe; }
+    .speaker-btn.active-b { border-color: #a78bfa; background: rgba(167, 139, 250, 0.18); color: #ede9fe; }
     .controls {
       display: grid;
       grid-template-columns: 1fr auto 1fr;
@@ -116,7 +129,7 @@
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 12px;
-      max-height: 180px;
+      max-height: 200px;
       overflow-y: auto;
       font-size: 0.92rem;
       line-height: 1.45;
@@ -163,10 +176,19 @@
 <body>
   <div class="app">
     <h1>Slovak ↔ English Live Translator</h1>
-    <p class="sub">Waits for your pause before translating, with a red stop highlight when paused.</p>
+    <p class="sub">Waits for your pause, detects SK/EN hints, tags Speaker A/B turns, and highlights stops in red.</p>
 
     <div id="stopBanner" class="stop-banner visible" role="alert">
       STOP TRANSLATING — MIC PAUSED
+    </div>
+
+    <div class="speaker-bar">
+      <button id="speakerABtn" class="speaker-btn active-a" type="button">Speaker A (SK → EN)</button>
+      <button id="speakerBBtn" class="speaker-btn" type="button">Speaker B (EN → SK)</button>
+      <label class="toggle">
+        <input type="checkbox" id="autoLangHint" checked />
+        Auto-switch lane on SK/EN hint
+      </label>
     </div>
 
     <div class="controls">
@@ -219,6 +241,11 @@
   </div>
 
   <script>
+    const SPEAKERS = {
+      A: { name: 'Speaker A', srcLang: 'sk-SK', dstLang: 'en', badge: '#38bdf8' },
+      B: { name: 'Speaker B', srcLang: 'en-US', dstLang: 'sk', badge: '#a78bfa' },
+    };
+
     const sourceLangEl = document.getElementById('sourceLang');
     const targetLangEl = document.getElementById('targetLang');
     const sourceTextEl = document.getElementById('sourceText');
@@ -228,6 +255,9 @@
     const voiceSelectEl = document.getElementById('voiceSelect');
     const pauseSecEl = document.getElementById('pauseSec');
     const liveAudioEl = document.getElementById('liveAudio');
+    const autoLangHintEl = document.getElementById('autoLangHint');
+    const speakerABtn = document.getElementById('speakerABtn');
+    const speakerBBtn = document.getElementById('speakerBBtn');
     const historyBox = document.getElementById('historyBox');
     const micBtn = document.getElementById('micBtn');
     const speakBtn = document.getElementById('speakBtn');
@@ -240,6 +270,7 @@
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     let recognition = null;
+    let activeSpeaker = 'A';
     let wantsOn = false;
     let isRecognizing = false;
     let isSpeaking = false;
@@ -247,11 +278,18 @@
     let lastProcessedIndex = -1;
     let pendingPhrase = '';
     let flushTimer = null;
+    let lastOutputLang = 'en';
     let voices = [];
     const recentPhrases = new Map();
 
     function normalize(s) {
       return s.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+    }
+
+    function detectLangHint(text) {
+      if (/[ľščťžýáíéóúňďŕäô]/i.test(text)) return 'sk';
+      if (/\b(ahoj|ďakujem|prosím|ako|nie|áno|kde|kedy|prepáč|dobre|čau)\b/i.test(text)) return 'sk';
+      return null;
     }
 
     function setStopHighlight(show, text = 'STOP TRANSLATING — MIC PAUSED') {
@@ -262,6 +300,26 @@
       } else {
         stopBannerEl.classList.remove('visible');
         statusEl.classList.remove('stopped');
+      }
+    }
+
+    function syncSpeakerButtons() {
+      speakerABtn.className = 'speaker-btn' + (activeSpeaker === 'A' ? ' active-a' : '');
+      speakerBBtn.className = 'speaker-btn' + (activeSpeaker === 'B' ? ' active-b' : '');
+    }
+
+    function applySpeaker(key, restart = true) {
+      activeSpeaker = key;
+      const sp = SPEAKERS[key];
+      sourceLangEl.value = sp.srcLang;
+      targetLangEl.value = sp.dstLang;
+      syncSpeakerButtons();
+      updateLabels();
+      populateVoices(sp.dstLang);
+      if (restart && wantsOn) {
+        clearPendingQueue();
+        stopRecognition();
+        setTimeout(startRecognition, 300);
       }
     }
 
@@ -279,15 +337,15 @@
 
     function updateLabels() {
       const srcIsSk = sourceLangEl.value.startsWith('sk');
-      sourceLabel.textContent = srcIsSk ? 'Heard Speech (Slovak)' : 'Heard Speech (English)';
+      sourceLabel.textContent = `${SPEAKERS[activeSpeaker].name} — Heard Speech (${srcIsSk ? 'Slovak' : 'English'})`;
       targetLabel.textContent = targetLangEl.value === 'en'
         ? 'Latest Translation (English)'
         : 'Latest Translation (Slovak)';
     }
 
-    function populateVoices() {
+    function populateVoices(langOverride) {
       voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
-      const prefix = targetLangEl.value;
+      const prefix = langOverride || targetLangEl.value;
       const matching = voices.filter(v => v.lang.toLowerCase().startsWith(prefix));
       const pool = matching.length ? matching : voices;
       voiceSelectEl.innerHTML = '';
@@ -315,11 +373,14 @@
       }
     }
 
-    function appendHistory(src, dst) {
+    function appendHistory(speakerKey, fromLang, toLang, src, dst) {
+      const sp = SPEAKERS[speakerKey];
       if (historyBox.querySelector('div[style]')) historyBox.innerHTML = '';
       const row = document.createElement('div');
       row.className = 'history-item';
-      row.innerHTML = `<strong>${escapeHtml(src)}</strong> → ${escapeHtml(dst)}`;
+      row.innerHTML =
+        `<span style="color:${sp.badge};font-weight:700;">[${sp.name} · ${fromLang.toUpperCase()}→${toLang.toUpperCase()}]</span> ` +
+        `<strong>${escapeHtml(src)}</strong> → ${escapeHtml(dst)}`;
       historyBox.prepend(row);
     }
 
@@ -365,7 +426,7 @@
         isRecognizing = true;
         if (!isSpeaking) {
           setMicUI('on');
-          statusEl.textContent = 'Listening continuously...';
+          statusEl.textContent = `Listening (${SPEAKERS[activeSpeaker].name})...`;
         }
       };
 
@@ -409,7 +470,7 @@
       try { recognition.start(); } catch (_) {}
     }
 
-    function speakText(text) {
+    function speakText(text, lang = lastOutputLang) {
       const clean = text.trim();
       if (!window.speechSynthesis || !clean) return;
 
@@ -423,14 +484,14 @@
       const utter = new SpeechSynthesisUtterance(clean);
       const selected = voices.find(v => v.name === voiceSelectEl.value);
       if (selected) utter.voice = selected;
-      utter.lang = targetLangEl.value === 'sk' ? 'sk-SK' : 'en-US';
+      utter.lang = lang === 'sk' ? 'sk-SK' : 'en-US';
 
       const done = () => {
         isSpeaking = false;
         echoGuardUntil = Date.now() + 1200;
         if (wantsOn) {
           setMicUI('on');
-          statusEl.textContent = 'Listening continuously...';
+          statusEl.textContent = `Listening (${SPEAKERS[activeSpeaker].name})...`;
           setTimeout(startRecognition, 700);
         } else {
           setMicUI('off');
@@ -454,14 +515,19 @@
       if (recentPhrases.has(norm)) return;
       recentPhrases.set(norm, now);
 
-      interimTextEl.textContent = '';
-      sourceTextEl.value = phrase;
+      const hint = autoLangHintEl.checked ? detectLangHint(phrase) : null;
+      if (hint === 'sk' && activeSpeaker !== 'A') {
+        applySpeaker('A', false);
+      }
 
       const from = sourceLangEl.value.startsWith('sk') ? 'sk' : 'en';
       const to = targetLangEl.value;
       if (from === to) return;
 
-      statusEl.textContent = 'Translating...';
+      interimTextEl.textContent = '';
+      sourceTextEl.value = phrase;
+      statusEl.textContent = `Translating (${SPEAKERS[activeSpeaker].name})...`;
+
       try {
         const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(phrase)}&langpair=${from}|${to}`;
         const res = await fetch(url);
@@ -469,19 +535,23 @@
         const translated = (data?.responseData?.translatedText || '').trim();
         if (!translated) return;
 
+        lastOutputLang = to;
         targetTextEl.value = translated;
-        appendHistory(phrase, translated);
+        appendHistory(activeSpeaker, from, to, phrase, translated);
 
         if (liveAudioEl.checked) {
-          speakText(translated);
+          speakText(translated, to);
         } else {
-          statusEl.textContent = wantsOn ? 'Listening continuously...' : 'STOP TRANSLATING';
+          statusEl.textContent = wantsOn ? `Listening (${SPEAKERS[activeSpeaker].name})...` : 'STOP TRANSLATING';
         }
       } catch (_) {
         statusEl.textContent = 'STOP TRANSLATING — Translation error';
         setStopHighlight(true, 'STOP TRANSLATING — TRANSLATION ERROR');
       }
     }
+
+    speakerABtn.addEventListener('click', () => applySpeaker('A', true));
+    speakerBBtn.addEventListener('click', () => applySpeaker('B', true));
 
     micBtn.addEventListener('click', () => {
       if (wantsOn) {
@@ -500,7 +570,7 @@
       }
     });
 
-    speakBtn.addEventListener('click', () => speakText(targetTextEl.value));
+    speakBtn.addEventListener('click', () => speakText(targetTextEl.value, lastOutputLang));
 
     clearBtn.addEventListener('click', () => {
       clearPendingQueue();
@@ -511,39 +581,39 @@
       historyBox.innerHTML = '<div style="color: var(--muted);">Conversation log will appear here.</div>';
     });
 
-    function restartIfRunning() {
-      clearPendingQueue();
-      updateLabels();
-      populateVoices();
-      if (wantsOn) {
-        stopRecognition();
-        setTimeout(startRecognition, 300);
-      }
-    }
-
     swapBtn.addEventListener('click', () => {
-      const nextSource = targetLangEl.value === 'sk' ? 'sk-SK' : 'en-US';
-      sourceLangEl.value = nextSource;
-      targetLangEl.value = nextSource.startsWith('sk') ? 'en' : 'sk';
-      restartIfRunning();
+      applySpeaker(activeSpeaker === 'A' ? 'B' : 'A', true);
     });
 
     sourceLangEl.addEventListener('change', () => {
       targetLangEl.value = sourceLangEl.value.startsWith('sk') ? 'en' : 'sk';
-      restartIfRunning();
+      clearPendingQueue();
+      updateLabels();
+      populateVoices(targetLangEl.value);
+      if (wantsOn) {
+        stopRecognition();
+        setTimeout(startRecognition, 300);
+      }
     });
 
     targetLangEl.addEventListener('change', () => {
       sourceLangEl.value = targetLangEl.value === 'en' ? 'sk-SK' : 'en-US';
-      restartIfRunning();
+      clearPendingQueue();
+      updateLabels();
+      populateVoices(targetLangEl.value);
+      if (wantsOn) {
+        stopRecognition();
+        setTimeout(startRecognition, 300);
+      }
     });
 
     if (window.speechSynthesis) {
-      window.speechSynthesis.onvoiceschanged = populateVoices;
+      window.speechSynthesis.onvoiceschanged = () => populateVoices(targetLangEl.value);
     }
 
+    syncSpeakerButtons();
     updateLabels();
-    populateVoices();
+    populateVoices('en');
   </script>
 </body>
 </html>
