@@ -30,7 +30,7 @@
     }
     .app {
       width: 100%;
-      max-width: 880px;
+      max-width: 920px;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 16px;
@@ -103,13 +103,13 @@
     .label { font-size: 0.85rem; color: var(--muted); font-weight: 600; }
     textarea {
       width: 100%;
-      min-height: 110px;
+      min-height: 115px;
       resize: vertical;
       background: transparent;
       color: var(--text);
       border: none;
       outline: none;
-      font-size: 1.05rem;
+      font-size: 1rem;
       line-height: 1.5;
     }
     .interim {
@@ -119,8 +119,13 @@
       font-style: italic;
     }
     .pending-bar {
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       color: #fde68a;
+      min-height: 20px;
+    }
+    .queue-bar {
+      font-size: 0.84rem;
+      color: #7dd3fc;
       min-height: 20px;
     }
     .history {
@@ -176,7 +181,7 @@
 <body>
   <div class="app">
     <h1>Slovak ↔ English Live Translator</h1>
-    <p class="sub">Waits for your pause, detects SK/EN hints, tags Speaker A/B turns, and highlights stops in red.</p>
+    <p class="sub">Splits long speech into ≤450-char chunks, streams full translations in the background, and flags stops in red.</p>
 
     <div id="stopBanner" class="stop-banner visible" role="alert">
       STOP TRANSLATING — MIC PAUSED
@@ -205,14 +210,15 @@
 
     <div class="grid">
       <div class="box">
-        <div class="label" id="sourceLabel">Heard Speech (Slovak)</div>
-        <textarea id="sourceText" placeholder="Speak naturally or type here..."></textarea>
+        <div class="label" id="sourceLabel">Speaker A — Full Source Transcript</div>
+        <textarea id="sourceText" placeholder="Full heard speech builds here..."></textarea>
         <div class="interim" id="interimText"></div>
         <div class="pending-bar" id="pendingText"></div>
       </div>
       <div class="box">
-        <div class="label" id="targetLabel">Latest Translation (English)</div>
-        <textarea id="targetText" readonly placeholder="Latest translation appears here..."></textarea>
+        <div class="label" id="targetLabel">Full Live Translation (English)</div>
+        <textarea id="targetText" readonly placeholder="Full translation streams here chunk-by-chunk..."></textarea>
+        <div class="queue-bar" id="queueText">Queue: idle</div>
       </div>
     </div>
 
@@ -223,8 +229,8 @@
         <input id="pauseSec" type="number" min="1" max="20" step="0.5" value="5" />
       </label>
       <label class="toggle">
-        <input type="checkbox" id="liveAudio" checked />
-        Speak aloud
+        <input type="checkbox" id="liveAudio" />
+        Speak chunks
       </label>
       <button id="speakBtn" type="button">🔊 Replay</button>
       <button id="clearBtn" type="button">Clear</button>
@@ -241,6 +247,8 @@
   </div>
 
   <script>
+    const MAX_CHUNK_CHARS = 450;
+    const CHUNK_GAP_MS = 300;
     const SPEAKERS = {
       A: { name: 'Speaker A', srcLang: 'sk-SK', dstLang: 'en', badge: '#38bdf8' },
       B: { name: 'Speaker B', srcLang: 'en-US', dstLang: 'sk', badge: '#a78bfa' },
@@ -251,6 +259,7 @@
     const sourceTextEl = document.getElementById('sourceText');
     const interimTextEl = document.getElementById('interimText');
     const pendingTextEl = document.getElementById('pendingText');
+    const queueTextEl = document.getElementById('queueText');
     const targetTextEl = document.getElementById('targetText');
     const voiceSelectEl = document.getElementById('voiceSelect');
     const pauseSecEl = document.getElementById('pauseSec');
@@ -280,7 +289,12 @@
     let flushTimer = null;
     let lastOutputLang = 'en';
     let voices = [];
+
+    const translationQueue = [];
+    let drainingQueue = false;
     const recentPhrases = new Map();
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
     function normalize(s) {
       return s.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
@@ -290,6 +304,36 @@
       if (/[ľščťžýáíéóúňďŕäô]/i.test(text)) return 'sk';
       if (/\b(ahoj|ďakujem|prosím|ako|nie|áno|kde|kedy|prepáč|dobre|čau)\b/i.test(text)) return 'sk';
       return null;
+    }
+
+    function splitIntoChunks(text, maxLen = MAX_CHUNK_CHARS) {
+      const clean = text.replace(/\s+/g, ' ').trim();
+      if (!clean) return [];
+      if (clean.length <= maxLen) return [clean];
+
+      const chunks = [];
+      let rest = clean;
+      while (rest.length > maxLen) {
+        let cut = -1;
+        const slice = rest.slice(0, maxLen + 1);
+        const sentenceMatch = slice.match(/.*[.!?](?:\s|$)/);
+        if (sentenceMatch && sentenceMatch[0].trim().length >= 40) {
+          cut = sentenceMatch[0].length;
+        } else {
+          cut = slice.lastIndexOf(' ');
+          if (cut <= 0) cut = maxLen;
+        }
+        chunks.push(rest.slice(0, cut).trim());
+        rest = rest.slice(cut).trim();
+      }
+      if (rest) chunks.push(rest);
+      return chunks;
+    }
+
+    function updateQueueUI() {
+      queueTextEl.textContent = drainingQueue || translationQueue.length
+        ? `Queue: ${translationQueue.length} chunk(s) waiting${drainingQueue ? ' · translating...' : ''}`
+        : 'Queue: idle';
     }
 
     function setStopHighlight(show, text = 'STOP TRANSLATING — MIC PAUSED') {
@@ -337,10 +381,10 @@
 
     function updateLabels() {
       const srcIsSk = sourceLangEl.value.startsWith('sk');
-      sourceLabel.textContent = `${SPEAKERS[activeSpeaker].name} — Heard Speech (${srcIsSk ? 'Slovak' : 'English'})`;
+      sourceLabel.textContent = `${SPEAKERS[activeSpeaker].name} — Full Source Transcript (${srcIsSk ? 'Slovak' : 'English'})`;
       targetLabel.textContent = targetLangEl.value === 'en'
-        ? 'Latest Translation (English)'
-        : 'Latest Translation (Slovak)';
+        ? 'Full Live Translation (English)'
+        : 'Full Live Translation (Slovak)';
     }
 
     function populateVoices(langOverride) {
@@ -384,6 +428,12 @@
       historyBox.prepend(row);
     }
 
+    function appendFullText(textarea, piece) {
+      const current = textarea.value.trim();
+      textarea.value = current ? `${current} ${piece}` : piece;
+      textarea.scrollTop = textarea.scrollHeight;
+    }
+
     function escapeHtml(str) {
       return str.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
@@ -398,13 +448,109 @@
     function queueFinalPhrase(text) {
       pendingPhrase = (pendingPhrase + ' ' + text).trim();
       const waitSec = (getPauseMs() / 1000).toFixed(1);
-      pendingTextEl.textContent = `Waiting ${waitSec}s to finish sentence: "${pendingPhrase}"`;
+      pendingTextEl.textContent = `Waiting ${waitSec}s (${pendingPhrase.length} chars) before chunking...`;
       clearTimeout(flushTimer);
       flushTimer = setTimeout(() => {
         const phraseToTranslate = pendingPhrase;
         clearPendingQueue();
-        if (phraseToTranslate) handleFinalPhrase(phraseToTranslate);
+        if (phraseToTranslate) enqueuePhraseChunks(phraseToTranslate);
       }, getPauseMs());
+    }
+
+    function enqueuePhraseChunks(phrase) {
+      const norm = normalize(phrase);
+      const now = Date.now();
+      if (!norm || norm.length < 2) return;
+
+      for (const [k, t] of recentPhrases.entries()) {
+        if (now - t > 15000) recentPhrases.delete(k);
+      }
+      if (recentPhrases.has(norm)) return;
+      recentPhrases.set(norm, now);
+
+      const hint = autoLangHintEl.checked ? detectLangHint(phrase) : null;
+      if (hint === 'sk' && activeSpeaker !== 'A') {
+        applySpeaker('A', false);
+      }
+
+      const from = sourceLangEl.value.startsWith('sk') ? 'sk' : 'en';
+      const to = targetLangEl.value;
+      if (from === to) return;
+
+      interimTextEl.textContent = '';
+      appendFullText(sourceTextEl, phrase);
+
+      const chunks = splitIntoChunks(phrase, MAX_CHUNK_CHARS);
+      chunks.forEach((chunk, idx) => {
+        translationQueue.push({
+          speakerKey: activeSpeaker,
+          from,
+          to,
+          chunk,
+          isFirstOfTurn: idx === 0,
+          fullSource: phrase,
+        });
+      });
+
+      updateQueueUI();
+      drainTranslationQueue();
+    }
+
+    async function drainTranslationQueue() {
+      if (drainingQueue) return;
+      drainingQueue = true;
+      updateQueueUI();
+
+      let turnSource = '';
+      let turnTranslatedParts = [];
+      let turnMeta = null;
+
+      while (translationQueue.length > 0) {
+        const item = translationQueue.shift();
+        updateQueueUI();
+        statusEl.textContent = `Translating chunk (${item.chunk.length} chars)...`;
+
+        try {
+          const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(item.chunk)}&langpair=${item.from}|${item.to}`;
+          const res = await fetch(url);
+          const data = await res.json();
+          const translated = (data?.responseData?.translatedText || '').trim();
+          if (!translated) continue;
+
+          lastOutputLang = item.to;
+          appendFullText(targetTextEl, translated);
+
+          if (item.isFirstOfTurn) {
+            if (turnMeta && turnTranslatedParts.length) {
+              appendHistory(turnMeta.speakerKey, turnMeta.from, turnMeta.to, turnSource, turnTranslatedParts.join(' '));
+            }
+            turnMeta = item;
+            turnSource = item.fullSource;
+            turnTranslatedParts = [translated];
+          } else {
+            turnTranslatedParts.push(translated);
+          }
+
+          if (liveAudioEl.checked && !isSpeaking) {
+            speakText(translated, item.to);
+          }
+        } catch (_) {
+          statusEl.textContent = 'STOP TRANSLATING — Translation error';
+          setStopHighlight(true, 'STOP TRANSLATING — TRANSLATION ERROR');
+        }
+
+        if (translationQueue.length > 0) await sleep(CHUNK_GAP_MS);
+      }
+
+      if (turnMeta && turnTranslatedParts.length) {
+        appendHistory(turnMeta.speakerKey, turnMeta.from, turnMeta.to, turnSource, turnTranslatedParts.join(' '));
+      }
+
+      drainingQueue = false;
+      updateQueueUI();
+      if (wantsOn && !isSpeaking) {
+        statusEl.textContent = `Listening (${SPEAKERS[activeSpeaker].name})...`;
+      }
     }
 
     function startRecognition() {
@@ -504,52 +650,6 @@
       window.speechSynthesis.speak(utter);
     }
 
-    async function handleFinalPhrase(phrase) {
-      const norm = normalize(phrase);
-      const now = Date.now();
-      if (!norm || norm.length < 2) return;
-
-      for (const [k, t] of recentPhrases.entries()) {
-        if (now - t > 12000) recentPhrases.delete(k);
-      }
-      if (recentPhrases.has(norm)) return;
-      recentPhrases.set(norm, now);
-
-      const hint = autoLangHintEl.checked ? detectLangHint(phrase) : null;
-      if (hint === 'sk' && activeSpeaker !== 'A') {
-        applySpeaker('A', false);
-      }
-
-      const from = sourceLangEl.value.startsWith('sk') ? 'sk' : 'en';
-      const to = targetLangEl.value;
-      if (from === to) return;
-
-      interimTextEl.textContent = '';
-      sourceTextEl.value = phrase;
-      statusEl.textContent = `Translating (${SPEAKERS[activeSpeaker].name})...`;
-
-      try {
-        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(phrase)}&langpair=${from}|${to}`;
-        const res = await fetch(url);
-        const data = await res.json();
-        const translated = (data?.responseData?.translatedText || '').trim();
-        if (!translated) return;
-
-        lastOutputLang = to;
-        targetTextEl.value = translated;
-        appendHistory(activeSpeaker, from, to, phrase, translated);
-
-        if (liveAudioEl.checked) {
-          speakText(translated, to);
-        } else {
-          statusEl.textContent = wantsOn ? `Listening (${SPEAKERS[activeSpeaker].name})...` : 'STOP TRANSLATING';
-        }
-      } catch (_) {
-        statusEl.textContent = 'STOP TRANSLATING — Translation error';
-        setStopHighlight(true, 'STOP TRANSLATING — TRANSLATION ERROR');
-      }
-    }
-
     speakerABtn.addEventListener('click', () => applySpeaker('A', true));
     speakerBBtn.addEventListener('click', () => applySpeaker('B', true));
 
@@ -558,6 +658,8 @@
         wantsOn = false;
         isSpeaking = false;
         clearPendingQueue();
+        translationQueue.length = 0;
+        updateQueueUI();
         window.speechSynthesis?.cancel();
         stopRecognition();
         interimTextEl.textContent = '';
@@ -574,6 +676,8 @@
 
     clearBtn.addEventListener('click', () => {
       clearPendingQueue();
+      translationQueue.length = 0;
+      updateQueueUI();
       sourceTextEl.value = '';
       targetTextEl.value = '';
       interimTextEl.textContent = '';
@@ -614,6 +718,7 @@
     syncSpeakerButtons();
     updateLabels();
     populateVoices('en');
+    updateQueueUI();
   </script>
 </body>
 </html>
